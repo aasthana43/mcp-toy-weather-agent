@@ -11,7 +11,29 @@ Full Implementation of:
   4. Agentic Guardrails & Human-in-the-Loop Hooks
   5. Async Memory Operations & History Compaction
 """
+# =====================================================================
+# ENTERPRISE SECRET MANAGEMENT (GCP SECRET MANAGER WITH ENV FALLBACK)
+# =====================================================================
+def get_secret(secret_id: str, project_id: Optional[str] = None) -> Optional[str]:
+    """Retrieves secret securely from Google Cloud Secret Manager with local env fallback."""
+    # 1. First attempt to fetch from Google Cloud Secret Manager if project is specified
+    proj = project_id or os.getenv("GCP_PROJECT_ID")
+    if proj:
+        try:
+            from google.cloud import secretmanager
+            client = secretmanager.SecretManagerServiceClient()
+            secret_name = f"projects/{proj}/secrets/{secret_id}/versions/latest"
+            response = client.access_secret_version(request={"name": secret_name})
+            return response.payload.data.decode("UTF-8").strip()
+        except Exception:
+            # Fall back gracefully to environment variable if Secret Manager is not reachable in local/eval mode
+            pass
+            
+    # 2. Local/CI fallback to environment variables
+    return os.getenv(secret_id)
 
+API_KEY = get_secret("GEMINI_API_KEY")
+PROJECT_ID = os.getenv("GCP_PROJECT_ID")
 import os
 import re
 import sys
