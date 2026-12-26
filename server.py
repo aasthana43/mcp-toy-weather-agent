@@ -536,7 +536,70 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
     return [types.TextContent(type="text", text=output)]
 
 
+async def run_http_server(port: int):
+    """Serve Cloud Run health checks and JSON orchestration endpoint when PORT is set."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    loop = asyncio.get_running_loop()
+
+    class AgentHTTPHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status_code: int, payload: dict):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path in ("/", "/healthz"):
+                self._send_json(200, {"status": "ok", "service": "multi-agent-weather-service"})
+            else:
+                self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self):
+            if self.path != "/orchestrate":
+                self._send_json(404, {"error": "Not found"})
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+                data = json.loads(raw_body.decode("utf-8"))
+            except (ValueError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON payload"})
+                return
+
+            city = data.get("city")
+            if not city or not str(city).strip():
+                self._send_json(400, {"error": "Missing 'city' field"})
+                return
+
+            session_id = str(data.get("session_id", "default_session"))
+            human_confirmed = bool(data.get("human_confirmed", False))
+            future = asyncio.run_coroutine_threadsafe(
+                coordinator.process_workflow(city, session_id, human_confirmed),
+                loop,
+            )
+            result = future.result(timeout=60)
+            self._send_json(200, {"result": result})
+
+        def log_message(self, format, *args):
+            # Suppress default stderr HTTP access logs; StructuredLogger handles telemetry.
+            return
+
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), AgentHTTPHandler)
+    try:
+        await asyncio.to_thread(httpd.serve_forever)
+    finally:
+        httpd.server_close()
+
+
 async def main():
+    port_env = os.getenv("PORT")
+    if port_env:
+        await run_http_server(int(port_env))
+        return
+
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,

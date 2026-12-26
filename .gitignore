@@ -2,7 +2,14 @@
 __pycache__/
 *.py[codz]
 *$py.class
-*.tf
+
+# Terraform local state and cache files
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+*.tfplan
 # C extensions
 *.so
 

@@ -1,0 +1,6 @@
+project_id            = "your-gcp-project-id"
+region                = "us-central1"
+service_name          = "mcp-weather-agent"
+artifact_repo_id      = "mcp-weather-agent"
+secret_id             = "GEMINI_API_KEY"
+allow_unauthenticated = false
