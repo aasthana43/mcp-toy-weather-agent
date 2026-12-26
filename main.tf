@@ -1,4 +1,4 @@
-# main.tf - Infrastructure as Code (IaC) for Agent Deployment
+# main.tf
 terraform {
   required_version = ">= 1.5.0"
   required_providers {
@@ -14,19 +14,7 @@ provider "google" {
   region  = var.region
 }
 
-variable "project_id" {
-  type        = string
-  description = "GCP Project ID"
-  default     = "synthetic-agent-project"
-}
-
-variable "region" {
-  type        = string
-  description = "Deployment region"
-  default     = "us-central1"
-}
-
-# 1. Secret Manager Configuration
+# 1. Secret Manager Configuration for secure credential handling
 resource "google_secret_manager_secret" "gemini_api_key" {
   secret_id = "GEMINI_API_KEY"
   replication {
@@ -34,20 +22,20 @@ resource "google_secret_manager_secret" "gemini_api_key" {
   }
 }
 
-# 2. Service Account for Agent Runtime
+# 2. Service Account for runtime isolation
 resource "google_service_account" "agent_runner" {
   account_id   = "agent-runner-sa"
   display_name = "Agentic Service Account"
 }
 
-# 3. IAM Secret Accessor Binding
+# 3. Secret Access Role Mapping
 resource "google_secret_manager_secret_iam_member" "secret_accessor" {
   secret_id = google_secret_manager_secret.gemini_api_key.id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.agent_runner.email}"
 }
 
-# 4. Cloud Run v2 Hosting the Multi-Agent Service
+# 4. Container Server Hosting
 resource "google_cloud_run_v2_service" "agent_service" {
   name     = "mcp-multi-agent-service"
   location = var.region
@@ -78,3 +66,4 @@ resource "google_cloud_run_v2_service" "agent_service" {
     }
   }
 }
+
