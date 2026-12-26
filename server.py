@@ -1,4 +1,23 @@
 # server.py
+# server.py
+import os
+from dotenv import load_dotenv
+from google import genai
+
+# Load environment variables from the local .env file
+load_dotenv()
+
+# Retrieve variables securely
+PROJECT_ID = os.getenv("GCP_PROJECT_ID")
+API_KEY = os.getenv("GEMINI_API_KEY")
+
+# Initialize your client securely
+# (Using the google-genai SDK as an example)
+if API_KEY:
+    client = genai.Client(api_key=API_KEY)
+else:
+    # Fallback to default credentials (e.g., Application Default Credentials / ADC)
+    client = genai.Client()
 import asyncio
 from mcp.server.models import InitializationOptions
 import mcp.types as types
