@@ -46,22 +46,62 @@ async def handle_list_tools() -> list[types.Tool]:
 
 @server.call_tool()
 async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent]:
-    """Execute the tool and return mock results."""
-    if name == "get_synthetic_weather":
-        city = arguments.get("city", "Unknown City").strip().lower()
-        
-        # Static toy responses
-        weather_map = {
-            "san francisco": "Sunny and 68°F",
-            "new york": "Rainy and 45°F",
-            "london": "Foggy and 52°F"
-        }
-        
-        weather = weather_map.get(city, "Partly Cloudy and 55°F (Default Mock Data)")
+    """Execute the tool and return mock results or descriptive recovery instructions."""
+    
+    # 1. Handle Unrecognized Tool Names Gracefully
+    if name != "get_synthetic_weather":
         return [
             types.TextContent(
                 type="text",
-                text=f"The current (mock) weather in {arguments.get('city')} is: {weather}."
+                text=(
+                    f"Error: Tool '{name}' is not recognized by this server. "
+                    f"Please look at the available tools and only call 'get_synthetic_weather'."
+                )
+            )
+        ]
+        
+    # 2. Extract arguments
+    city_arg = arguments.get("city")
+    if not city_arg:
+        return [
+            types.TextContent(
+                type="text",
+                text=(
+                    "Error: The 'city' parameter is missing. "
+                    "Please prompt the user to provide a specific city name, "
+                    "then re-try calling 'get_synthetic_weather' with the 'city' parameter set."
+                )
+            )
+        ]
+        
+    city = str(city_arg).strip().lower()
+    
+    # 3. Handle Supported vs Unsupported Cities with Guided Recovery
+    weather_map = {
+        "san francisco": "Sunny and 68°F",
+        "new york": "Rainy and 45°F",
+        "london": "Foggy and 52°F"
+    }
+    
+    if city in weather_map:
+        return [
+            types.TextContent(
+                type="text",
+                text=f"The current (mock) weather in {city_arg} is: {weather_map[city]}."
+            )
+        ]
+    else:
+        # Instead of crashing, guide the LLM back to safety!
+        supported_cities = ", ".join([c.title() for c in weather_map.keys()])
+        return [
+            types.TextContent(
+                type="text",
+                text=(
+                    f"Error: Weather data is not available for '{city_arg}'. "
+                    f"This synthetic weather service only supports: {supported_cities}. "
+                    f"Please inform the user of this limitation and ask them if they would "
+                    f"like to query one of our supported cities instead."
+                )
             )
         ]
     raise ValueError(f"Tool not found: {name}")
