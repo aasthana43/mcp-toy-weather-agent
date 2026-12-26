@@ -1,5 +1,7 @@
 mcp>=0.1.0
-python-dotenv
 google-genai
+python-dotenv
 aiofiles
 pydantic
+opentelemetry-api>=1.20.0
+opentelemetry-sdk>=1.20.0

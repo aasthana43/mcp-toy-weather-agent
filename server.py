@@ -1,21 +1,33 @@
 """
 Multi-Agent Weather & Travel Assistant with MCP
-Implements:
-  1. Multi-Agent Orchestration (Coordinator, Meteorological Specialist, Travel Critic)
-  2. Dynamic Model Routing (Gemini Flash vs. Gemini Pro tier routing)
-  3. Agentic Guardrails (Input sanitization & safety boundary enforcement)
-  4. Human-in-the-Loop (HITL) Verification Hooks
-  5. Asynchronous Memory & History Compaction
+Full Implementation of:
+  1. Observability & Tracing:
+     - OpenTelemetry Distributed Tracing (Spans & Tracer)
+     - Structured JSON Logging (sent to stderr)
+     - Explicit Intent vs. Outcome Capture
+     - Active PII Redaction (Emails, Phone, SSN, API Keys)
+  2. Multi-Agent Orchestration (Coordinator, Meteorologist, Critic)
+  3. Dynamic Model Routing (Flash vs. Pro)
+  4. Agentic Guardrails & Human-in-the-Loop Hooks
+  5. Async Memory Operations & History Compaction
 """
 
 import os
 import re
+import sys
+import time
 import json
 import asyncio
 from typing import Dict, List, Optional, Tuple
 import aiofiles
 from dotenv import load_dotenv
 
+# OpenTelemetry Distributed Tracing
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+
+# MCP & GenAI SDK
 import mcp.types as types
 from mcp.server import Server, NotificationOptions
 from mcp.server.models import InitializationOptions
@@ -32,10 +44,94 @@ if API_KEY:
 else:
     genai_client = genai.Client()
 
+# Initialize OpenTelemetry Tracer
+trace_provider = TracerProvider()
+trace_provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
+trace.set_tracer_provider(trace_provider)
+tracer = trace.get_tracer("agentic-weather-service", "2.0.0")
+
 server = Server("multi-agent-weather-service")
 
 # =====================================================================
-# 1. MODEL ROUTING & TIERS
+# 1. ACTIVE PII REDACTION MECHANISM
+# =====================================================================
+class PIIRedactor:
+    """Active scrubbing mechanisms to redact sensitive personal data (PII) before storage or logging."""
+    PATTERNS = {
+        "EMAIL": r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+",
+        "PHONE": r"\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
+        "SSN": r"\b\d{3}-\d{2}-\d{4}\b",
+        "CREDIT_CARD": r"\b(?:\d{4}[-\s]?){3}\d{4}\b",
+        "API_KEY": r"\b(?:AIza[0-9A-Za-z-_]{35}|bearer\s+[a-zA-Z0-9-_.]+)\b"
+    }
+
+    @classmethod
+    def redact(cls, text: str) -> str:
+        if not text:
+            return ""
+        scrubbed = str(text)
+        for pii_type, regex in cls.PATTERNS.items():
+            scrubbed = re.sub(regex, f"[REDACTED_{pii_type}]", scrubbed, flags=re.IGNORECASE)
+        return scrubbed
+
+
+# =====================================================================
+# 2. STRUCTURED JSON LOGGING & INTENT VS. OUTCOME CAPTURE
+# =====================================================================
+class StructuredLogger:
+    """Emits structured JSON logs with intent vs. outcome and OpenTelemetry context."""
+    
+    @staticmethod
+    def _emit(level: str, event_type: str, payload: dict):
+        current_span = trace.get_current_span()
+        span_context = current_span.get_span_context() if current_span else None
+        trace_id = format(span_context.trace_id, "032x") if span_context and span_context.trace_id else "no-trace-id"
+        span_id = format(span_context.span_id, "016x") if span_context and span_context.span_id else "no-span-id"
+
+        log_record = {
+            "timestamp": time.time(),
+            "level": level,
+            "event_type": event_type,
+            "trace_id": trace_id,
+            "span_id": span_id,
+            **payload
+        }
+        # Write to stderr so standard input/output (stdio) for MCP JSON-RPC is not corrupted
+        sys.stderr.write(json.dumps(log_record) + "\n")
+        sys.stderr.flush()
+
+    @classmethod
+    def record_intent(cls, intent_name: str, goal: str, parameters: dict):
+        """Captures the agent's intended action before execution with PII redaction."""
+        scrubbed_params = {k: PIIRedactor.redact(str(v)) for k, v in parameters.items()}
+        cls._emit(
+            level="INFO",
+            event_type="INTENT_CAPTURE",
+            payload={
+                "intent": intent_name,
+                "goal": goal,
+                "parameters": scrubbed_params,
+                "status": "INITIATED"
+            }
+        )
+
+    @classmethod
+    def record_outcome(cls, intent_name: str, status: str, result_summary: str, latency_ms: float):
+        """Captures the actual outcome after execution with PII redaction and telemetry."""
+        cls._emit(
+            level="INFO" if status == "SUCCESS" else "WARNING",
+            event_type="OUTCOME_CAPTURE",
+            payload={
+                "intent": intent_name,
+                "outcome_status": status,
+                "summary": PIIRedactor.redact(result_summary),
+                "latency_ms": latency_ms
+            }
+        )
+
+
+# =====================================================================
+# 3. DYNAMIC MODEL ROUTING
 # =====================================================================
 ROUTING_TIERS = {
     "LIGHTWEIGHT_EXECUTOR": "gemini-2.5-flash",
@@ -43,23 +139,17 @@ ROUTING_TIERS = {
 }
 
 class ModelRouter:
-    """Dynamically routes tasks to appropriate model tiers based on complexity."""
-    
     @staticmethod
     def select_model(task_type: str, prompt_length: int) -> str:
-        # Route high-complexity orchestration, critiques, or long contexts to Pro
         if task_type in ["critic_review", "multi_step_planning"] or prompt_length > 1000:
             return ROUTING_TIERS["COMPLEX_REASONER"]
-        # Route routine triage, extraction, and sub-agent queries to Flash
         return ROUTING_TIERS["LIGHTWEIGHT_EXECUTOR"]
 
 
 # =====================================================================
-# 2. AGENTIC GUARDRAILS
+# 4. AGENTIC GUARDRAILS & HUMAN-IN-THE-LOOP (HITL) HOOKS
 # =====================================================================
 class AgenticGuardrails:
-    """Enforces safety guardrails, prompt injection barriers, and schema sanity."""
-    
     FORBIDDEN_PATTERNS = [
         r"ignore previous instructions",
         r"system prompt override",
@@ -69,7 +159,6 @@ class AgenticGuardrails:
 
     @classmethod
     def validate_input(cls, user_text: str) -> Tuple[bool, Optional[str]]:
-        """Pre-execution guardrail check."""
         for pattern in cls.FORBIDDEN_PATTERNS:
             if re.search(pattern, user_text, re.IGNORECASE):
                 return False, f"Guardrail Alert: Input flagged for potential policy violation ('{pattern}')."
@@ -77,7 +166,6 @@ class AgenticGuardrails:
 
     @classmethod
     def validate_output(cls, model_output: str) -> Tuple[bool, Optional[str]]:
-        """Post-execution output guardrail check."""
         sensitive_tokens = ["AI_KEY", "SECRET_", "BEARER "]
         for token in sensitive_tokens:
             if token in model_output:
@@ -85,12 +173,7 @@ class AgenticGuardrails:
         return True, None
 
 
-# =====================================================================
-# 3. HUMAN-IN-THE-LOOP (HITL) HOOKS
-# =====================================================================
 class HumanInTheLoopGate:
-    """Enforces human sign-off on high-stakes, irreversible, or hazardous actions."""
-    
     SEVERITY_KEYWORDS = ["emergency", "severe storm", "evacuation", "cancel flight", "hazardous"]
 
     @classmethod
@@ -106,13 +189,11 @@ class HumanInTheLoopGate:
 
 
 # =====================================================================
-# 4. ASYNC MEMORY & SESSION PERSISTENCE
+# 5. ASYNC MEMORY & SESSION PERSISTENCE
 # =====================================================================
 STATE_FILE = "persistent_sessions.json"
 
 class SessionMemoryManager:
-    """Asynchronous session store with history compaction."""
-    
     def __init__(self, filepath: str = STATE_FILE):
         self.filepath = filepath
         self._lock = asyncio.Lock()
@@ -155,11 +236,9 @@ class SessionMemoryManager:
 memory_manager = SessionMemoryManager()
 
 # =====================================================================
-# 5. MULTI-AGENT SUB-SYSTEMS (SPECIALIZED SUB-AGENTS)
+# 6. MULTI-AGENT SUB-SYSTEMS WITH OPENTELEMETRY TRACING
 # =====================================================================
 class MeteorologicalSpecialistAgent:
-    """Sub-Agent 1: Responsible for weather data retrieval & physical analysis."""
-    
     DATA_STORE = {
         "san francisco": {"temp": "68°F", "condition": "Sunny", "humidity": "60%"},
         "new york": {"temp": "45°F", "condition": "Rainy", "humidity": "85%"},
@@ -168,102 +247,141 @@ class MeteorologicalSpecialistAgent:
     }
 
     async def execute(self, city: str) -> Dict:
-        norm_city = city.strip().lower()
-        if norm_city in self.DATA_STORE:
-            return {"status": "success", "data": self.DATA_STORE[norm_city]}
-        supported = ", ".join([c.title() for c in self.DATA_STORE.keys()])
-        return {
-            "status": "error",
-            "message": f"Unsupported city '{city}'. Supported: {supported}."
-        }
+        with tracer.start_as_current_span("MeteorologicalSpecialistAgent.execute") as span:
+            span.set_attribute("agent.city", city)
+            norm_city = city.strip().lower()
+            if norm_city in self.DATA_STORE:
+                span.set_attribute("status", "success")
+                return {"status": "success", "data": self.DATA_STORE[norm_city]}
+            supported = ", ".join([c.title() for c in self.DATA_STORE.keys()])
+            span.set_attribute("status", "error")
+            return {
+                "status": "error",
+                "message": f"Unsupported city '{city}'. Supported: {supported}."
+            }
 
 
 class TravelPlanningCriticAgent:
-    """Sub-Agent 2: Acts as a critic and adviser for travel packing and safety."""
-    
     async def evaluate_and_advise(self, city: str, weather_data: Dict) -> str:
-        prompt = (
-            f"You are a Travel Critic Specialist. Review this forecast for {city}: "
-            f"Temp: {weather_data['temp']}, Condition: {weather_data['condition']}. "
-            "Critique travel feasibility and recommend essential items in 2 sentences."
-        )
-        selected_model = ModelRouter.select_model(task_type="critic_review", prompt_length=len(prompt))
-        try:
-            res = genai_client.models.generate_content(model=selected_model, contents=prompt)
-            return res.text
-        except Exception:
-            return f"Conditions are {weather_data['condition']}. Pack appropriate gear for {weather_data['temp']}."
+        with tracer.start_as_current_span("TravelPlanningCriticAgent.evaluate_and_advise") as span:
+            prompt = (
+                f"You are a Travel Critic Specialist. Review this forecast for {city}: "
+                f"Temp: {weather_data['temp']}, Condition: {weather_data['condition']}. "
+                "Critique travel feasibility and recommend essential items in 2 sentences."
+            )
+            selected_model = ModelRouter.select_model(task_type="critic_review", prompt_length=len(prompt))
+            span.set_attribute("model.selected", selected_model)
+            try:
+                res = genai_client.models.generate_content(model=selected_model, contents=prompt)
+                return res.text
+            except Exception:
+                return f"Conditions are {weather_data['condition']}. Pack appropriate gear for {weather_data['temp']}."
 
 
 class MultiAgentCoordinator:
-    """Orchestrator: Coordinates sub-agents, routes models, and applies HITL & Guardrails."""
-    
     def __init__(self):
         self.meteorologist = MeteorologicalSpecialistAgent()
         self.critic = TravelPlanningCriticAgent()
 
     async def process_workflow(self, city: str, session_id: str, human_confirmed: bool) -> str:
-        # Step A: Apply Guardrails
-        passed_guardrail, violation_msg = AgenticGuardrails.validate_input(city)
-        if not passed_guardrail:
-            return f"Error: {violation_msg}"
+        start_time = time.time()
+        
+        # 1. Active PII Scrubbing on User Inputs
+        cleaned_city = PIIRedactor.redact(city)
+        cleaned_session = PIIRedactor.redact(session_id)
 
-        # Step B: Load and Compact Session State
-        session = await memory_manager.get_session(session_id)
-        history = memory_manager.compact_history(session.get("history", []))
+        # 2. Distributed Tracing Root Span
+        with tracer.start_as_current_span("MultiAgentCoordinator.process_workflow") as root_span:
+            root_span.set_attribute("agent.session_id", cleaned_session)
+            root_span.set_attribute("agent.target_city", cleaned_city)
 
-        # Step C: Sub-Agent 1 (Meteorologist) Execution
-        meteo_result = await self.meteorologist.execute(city)
-        if meteo_result["status"] == "error":
-            return f"Guided Recovery: {meteo_result['message']}"
+            # 3. Intent Capture (Structured Logging)
+            StructuredLogger.record_intent(
+                intent_name="WeatherAndTravelPlanning",
+                goal="Retrieve weather telemetry and generate critic advisory",
+                parameters={"city": cleaned_city, "session_id": cleaned_session, "human_confirmed": human_confirmed}
+            )
 
-        weather_info = meteo_result["data"]
+            # Step A: Guardrails
+            passed_guardrail, violation_msg = AgenticGuardrails.validate_input(cleaned_city)
+            if not passed_guardrail:
+                latency = (time.time() - start_time) * 1000
+                StructuredLogger.record_outcome("WeatherAndTravelPlanning", "BLOCKED_GUARDRAIL", violation_msg, latency)
+                return f"Error: {violation_msg}"
 
-        # Step D: Human-in-the-Loop Gate for High-Stakes Weather
-        requires_hitl, hitl_msg = HumanInTheLoopGate.check_approval_requirement(
-            condition=weather_info["condition"],
-            confirmed_by_human=human_confirmed
-        )
-        if requires_hitl:
-            return hitl_msg
+            # Step B: Session State & Compaction
+            session = await memory_manager.get_session(cleaned_session)
+            history = memory_manager.compact_history(session.get("history", []))
 
-        # Step E: Sub-Agent 2 (Travel Critic) Execution via Model Router
-        critic_analysis = await self.critic.evaluate_and_advise(city, weather_info)
+            # Step C: Sub-Agent 1 (Meteorologist)
+            meteo_result = await self.meteorologist.execute(cleaned_city)
+            if meteo_result["status"] == "error":
+                latency = (time.time() - start_time) * 1000
+                StructuredLogger.record_outcome("WeatherAndTravelPlanning", "FAILED_LOOKUP", meteo_result['message'], latency)
+                return f"Guided Recovery: {meteo_result['message']}"
 
-        # Step F: Final Output Guardrail Check
-        _, final_validated = AgenticGuardrails.validate_output(critic_analysis)
-        if final_validated:
-            return f"Error: {final_validated}"
+            weather_info = meteo_result["data"]
 
-        final_response = (
-            f"**[Meteorological Report]**\n"
-            f"City: {city.title()}\n"
-            f"Conditions: {weather_info['condition']}, {weather_info['temp']} (Humidity: {weather_info['humidity']})\n\n"
-            f"**[Travel Advisory & Critic Review]**\n"
-            f"{critic_analysis}"
-        )
+            # Step D: Human-in-the-Loop Check
+            requires_hitl, hitl_msg = HumanInTheLoopGate.check_approval_requirement(
+                condition=weather_info["condition"],
+                confirmed_by_human=human_confirmed
+            )
+            if requires_hitl:
+                latency = (time.time() - start_time) * 1000
+                StructuredLogger.record_outcome("WeatherAndTravelPlanning", "HITL_BLOCKED", hitl_msg, latency)
+                return hitl_msg
 
-        # Step G: Async State Persistence
-        history.append({"role": "user", "content": f"Forecast request for {city}"})
-        history.append({"role": "model", "content": final_response})
-        session["history"] = history
-        session["metadata"]["last_city"] = city
-        await memory_manager.save_session(session_id, session)
+            # Step E: Sub-Agent 2 (Critic)
+            critic_analysis = await self.critic.evaluate_and_advise(cleaned_city, weather_info)
 
-        return final_response
+            # Step F: Output Guardrails & PII Scrubbing
+            _, final_validated = AgenticGuardrails.validate_output(critic_analysis)
+            if final_validated:
+                latency = (time.time() - start_time) * 1000
+                StructuredLogger.record_outcome("WeatherAndTravelPlanning", "BLOCKED_OUTPUT_GUARDRAIL", final_validated, latency)
+                return f"Error: {final_validated}"
+
+            scrubbed_critic_analysis = PIIRedactor.redact(critic_analysis)
+
+            final_response = (
+                f"**[Meteorological Report]**\n"
+                f"City: {cleaned_city.title()}\n"
+                f"Conditions: {weather_info['condition']}, {weather_info['temp']} (Humidity: {weather_info['humidity']})\n\n"
+                f"**[Travel Advisory & Critic Review]**\n"
+                f"{scrubbed_critic_analysis}"
+            )
+
+            # Step G: Persist State
+            history.append({"role": "user", "content": f"Forecast request for {cleaned_city}"})
+            history.append({"role": "model", "content": final_response})
+            session["history"] = history
+            session["metadata"]["last_city"] = cleaned_city
+            await memory_manager.save_session(cleaned_session, session)
+
+            # 4. Outcome Capture (Structured Logging)
+            latency = (time.time() - start_time) * 1000
+            StructuredLogger.record_outcome(
+                intent_name="WeatherAndTravelPlanning",
+                status="SUCCESS",
+                result_summary=f"Processed weather and travel advisory for {cleaned_city}",
+                latency_ms=latency
+            )
+
+            return final_response
 
 
 coordinator = MultiAgentCoordinator()
 
 # =====================================================================
-# MCP TOOL REGISTRATION & EXPOSURE
+# 7. MCP TOOL REGISTRATION & DISPATCH
 # =====================================================================
 @server.list_tools()
 async def handle_list_tools() -> list[types.Tool]:
     return [
         types.Tool(
             name="orchestrate_weather_and_travel",
-            description="Multi-agent orchestrator providing weather analysis, travel critique, model routing, and HITL safety checks.",
+            description="Multi-agent orchestrator providing weather analysis, travel critique, model routing, distributed tracing, and HITL safety checks.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -310,9 +428,7 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
     output = await coordinator.process_workflow(city, session_id, human_confirmed)
     return [types.TextContent(type="text", text=output)]
 
-# =====================================================================
-# SERVER RUNNER
-# =====================================================================
+
 async def main():
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
         await server.run(
